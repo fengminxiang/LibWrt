@@ -1,0 +1,223 @@
+name: Build LibWrt + Open-Box Slim (JDCloud RE-SS-01)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libwrt-openbox-slim-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LIBWRT_REPO: https://github.com/LiBwrt/LibWrt.git
+  # Current 25.12-nss HEAD when this recipe was generated (2026-12-30).
+  LIBWRT_COMMIT: f82a549437f81c710febe33360d85fc03a70df67
+  # Upstream Open-Box release to package.
+  OPENBOX_VERSION: "0.1.536"
+  OPENBOX_WRAPPER_REPO: https://github.com/kiddin9/luci-app-open-box.git
+  # Pinned commit of the third-party Open-Box OpenWrt packaging rules.
+  OPENBOX_WRAPPER_COMMIT: 75af23c217c3bd4b1c1bdd90eeefe9f2866ddab9
+  # SHA256 values from the v0.1.536 upstream .sha256 release assets (arm64).
+  OPENBOX_APP_SHA256: "1dbd5fbb0a765fc832d207f42016319c524523d262580e085c040b6bbd100d29"
+  OPENBOX_KERNEL_SHA256: "bf0ac96290219ec004bb3f9097592b5d192583de6a20cbc3d1645c629aebbe68"
+  OPENBOX_GEO_SHA256: "09d4bc984863ff66eb01aef805437bf954b76a468dbfca3b1c6c4468f079ccba"
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/google/chrome
+          sudo apt-get clean
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libncursesw5-dev libreadline-dev libfuse-dev libssl-dev \
+            libtool lrzsz genisoimage msmtp nano ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip libpython3-dev qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
+            xmlto xxd zlib1g-dev file zstd
+
+      - name: Fetch LibWrt source at pinned commit
+        run: |
+          set -euo pipefail
+          mkdir -p libwrt
+          cd libwrt
+          git init -q
+          git remote add origin "${LIBWRT_REPO}"
+          git fetch --depth 1 origin "${LIBWRT_COMMIT}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${LIBWRT_COMMIT}"
+          git log -1 --oneline
+
+      - name: Restore OpenWrt download cache
+        uses: actions/cache@v4
+        with:
+          path: libwrt/dl
+          key: libwrt-dl-${{ env.LIBWRT_COMMIT }}-openbox-${{ env.OPENBOX_VERSION }}-${{ hashFiles('configs/jdcloud-re-ss-01-openbox-slim.config') }}
+          restore-keys: |
+            libwrt-dl-${{ env.LIBWRT_COMMIT }}-openbox-${{ env.OPENBOX_VERSION }}-
+
+      - name: Update and install LibWrt feeds
+        working-directory: libwrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add pinned Open-Box build package
+        run: |
+          set -euo pipefail
+          mkdir -p libwrt/package/luci-app-open-box
+          cd libwrt/package/luci-app-open-box
+          git init -q
+          git remote add origin "${OPENBOX_WRAPPER_REPO}"
+          git fetch --depth 1 origin "${OPENBOX_WRAPPER_COMMIT}"
+          git checkout -q FETCH_HEAD
+          # The wrapper currently pins an older upstream version. Use the
+          # version selected in workflow env instead.
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${OPENBOX_VERSION}/" Makefile
+          grep -E '^(PKG_NAME|PKG_VERSION|PKG_RELEASE):=' Makefile
+
+      - name: Prefetch and verify Open-Box arm64 components
+        run: |
+          set -euo pipefail
+          mkdir -p libwrt/dl
+          base="https://github.com/liandu2024/Open-Box/releases/download/v${OPENBOX_VERSION}"
+          for part in app kernel geo; do
+            file="open-box-v${OPENBOX_VERSION}-linux-arm64-${part}.tar.gz"
+            echo "Downloading ${file}"
+            curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+              -o "libwrt/dl/${file}" "${base}/${file}"
+          done
+          echo "${OPENBOX_APP_SHA256}  libwrt/dl/open-box-v${OPENBOX_VERSION}-linux-arm64-app.tar.gz" | sha256sum -c -
+          echo "${OPENBOX_KERNEL_SHA256}  libwrt/dl/open-box-v${OPENBOX_VERSION}-linux-arm64-kernel.tar.gz" | sha256sum -c -
+          echo "${OPENBOX_GEO_SHA256}  libwrt/dl/open-box-v${OPENBOX_VERSION}-linux-arm64-geo.tar.gz" | sha256sum -c -
+          ls -lh libwrt/dl/open-box-*
+
+      - name: Generate and validate slim config
+        working-directory: libwrt
+        run: |
+          set -euo pipefail
+          cp ../configs/jdcloud-re-ss-01-openbox-slim.config .config
+          make defconfig
+          cp .config ../build.config
+
+          grep -q '^CONFIG_TARGET_qualcommax=y$' .config
+          grep -q '^CONFIG_TARGET_qualcommax_ipq60xx=y$' .config
+          grep -q '^CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y$' .config
+          grep -q '^CONFIG_PACKAGE_luci-app-open-box=y$' .config
+          grep -q '^CONFIG_OPENBOX_CUSTOM_COMPONENTS=y$' .config
+          grep -q '^CONFIG_OPENBOX_BUNDLE_SINGBOX=y$' .config
+          grep -q '^CONFIG_OPENBOX_BUNDLE_GEODATA=y$' .config
+          if grep -q '^CONFIG_OPENBOX_BUNDLE_MIHOMO=y$' .config; then
+            echo "ERROR: Mihomo must not be bundled in the slim build"
+            exit 1
+          fi
+
+          for pkg in \
+            luci-app-open-box kmod-tun kmod-nft-queue kmod-nft-nat kmod-veth \
+            ip-full ca-bundle curl luci-base \
+            luci-app-upnp miniupnpd-nftables \
+            luci-app-cloudflared cloudflared
+          do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "ERROR: expected package is not built-in: ${pkg}"
+              exit 1
+            fi
+          done
+
+          echo "=== Selected build settings ==="
+          grep -E '^(CONFIG_TARGET_qualcommax|CONFIG_OPENBOX_|CONFIG_PACKAGE_luci-app-open-box=|CONFIG_PACKAGE_luci-app-upnp=|CONFIG_PACKAGE_luci-app-cloudflared=|CONFIG_PACKAGE_miniupnpd-nftables=|CONFIG_PACKAGE_cloudflared=|CONFIG_PACKAGE_kmod-(tun|nft-queue|nft-nat|veth)=|CONFIG_PACKAGE_ip-full=|CONFIG_PACKAGE_ca-bundle=|CONFIG_PACKAGE_curl=)' .config
+          echo "=== Open-Box package recipe version ==="
+          grep -E '^(PKG_NAME|PKG_VERSION|PKG_RELEASE):=' package/luci-app-open-box/Makefile
+
+      - name: Download package sources
+        working-directory: libwrt
+        run: |
+          set -o pipefail
+          make download -j8 V=s 2>&1 | tee download.log
+
+      - name: Compile firmware
+        working-directory: libwrt
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" V=s 2>&1 | tee build.log
+
+      - name: Collect firmware artifacts
+        if: success()
+        run: |
+          set -euo pipefail
+          out="libwrt/bin/targets/qualcommax/ipq60xx"
+          mkdir -p artifact
+          echo "=== Target output directory ==="
+          ls -lh "$out"
+          find "$out" -maxdepth 1 -type f -name '*jdcloud_re-ss-01*' -print
+          cp "$out"/*jdcloud_re-ss-01* artifact/
+          cp "$out"/sha256sums artifact/ 2>/dev/null || true
+          cp build.config artifact/build.config
+          cp libwrt/.config artifact/final.config
+          (
+            cd artifact
+            sha256sum *jdcloud_re-ss-01* > FIRMWARE.sha256
+          )
+          cat > artifact/BUILD-INFO.txt <<EOF
+          LibWrt commit: ${LIBWRT_COMMIT}
+          Open-Box version: ${OPENBOX_VERSION}
+          Open-Box wrapper commit: ${OPENBOX_WRAPPER_COMMIT}
+          Target: qualcommax/ipq60xx
+          Device profile: jdcloud_re-ss-01 (JDCloud RE-SS-01)
+          Bundled Open-Box components: app/panel + sing-box kernel + GeoSite/GeoIP
+          Not bundled: Mihomo kernel
+          Additional LuCI apps: luci-app-upnp (miniupnpd-nftables), luci-app-cloudflared (cloudflared)
+          Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          ls -lh artifact
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libwrt-jdcloud-re-ss-01-openbox-${{ env.OPENBOX_VERSION }}-slim
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-${{ github.run_number }}
+          path: |
+            libwrt/build.log
+            libwrt/download.log
+            build.config
+          if-no-files-found: ignore
+          retention-days: 7
